@@ -154,6 +154,253 @@ def _compat_runtime():
         pass
 
 
+
+# ---------------------------------------------------------------------------
+# build 4: motor de separação quebrado (numpy 2.x com PyTorch < 2.3, onnxruntime
+# faltando) — ponte numpy<->torch sem usar a ponte do PyTorch e auto-reparo do venv.
+# ---------------------------------------------------------------------------
+def _np_para_torch(arr):
+    """numpy (...,) -> tensor float32 na CPU, mesmo se a ponte numpy do PyTorch estiver quebrada
+    (torch.from_numpy -> "Numpy is not available" / "Could not infer dtype of numpy.float32")."""
+    import numpy as np
+    import torch
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    try:
+        return torch.from_numpy(a)
+    except Exception:
+        pass
+    try:
+        return torch.frombuffer(bytearray(a.tobytes()), dtype=torch.float32).clone().reshape(a.shape)
+    except Exception:
+        return torch.tensor(a.tolist(), dtype=torch.float32).reshape(a.shape)
+
+
+def _torch_para_np(t):
+    """tensor -> numpy float32, mesmo se a ponte numpy do PyTorch estiver quebrada."""
+    import numpy as np
+    import torch
+    t = t.detach().cpu()
+    try:
+        return t.numpy()
+    except Exception:
+        pass
+    t = t.contiguous()
+    if t.dtype != torch.float32:
+        t = t.float().contiguous()
+    forma = tuple(t.shape)
+    try:
+        # bytes(storage) começa no início do armazenamento: respeita o deslocamento da fatia/visão
+        # (ex.: fontes[i] do Demucs) e o tamanho real do armazenamento.
+        arm = t.untyped_storage()
+        bruto = bytes(arm)
+        tam = len(bruto)
+        nb = getattr(arm, "nbytes", None)
+        nb = nb() if callable(nb) else nb
+        if nb and tam != nb and tam % nb == 0:
+            tam = nb  # TypedStorage antigo: bytes() repete os dados
+        ini = t.storage_offset() * t.element_size()
+        a = np.frombuffer(bruto[:tam], dtype=np.float32, count=t.numel(), offset=ini)
+        return a.reshape(forma).copy()
+    except Exception:
+        return np.asarray(t.tolist(), dtype=np.float32).reshape(forma)
+
+
+_TESTE_MOTOR = r"""
+import sys, json
+r = {}
+try:
+    import numpy as np
+    r["numpy"] = np.__version__
+except Exception as e:
+    np = None
+    r["numpy_erro"] = "%s: %s" % (type(e).__name__, e)
+try:
+    import torch
+    r["torch"] = torch.__version__
+except Exception as e:
+    torch = None
+    r["torch_erro"] = "%s: %s" % (type(e).__name__, e)
+if np is not None and torch is not None:
+    try:
+        a = np.ascontiguousarray(np.arange(6, dtype=np.float32).reshape(2, 3))
+        t = torch.from_numpy(a)
+        b = t.numpy()
+        assert float(b[1, 2]) == 5.0
+        r["ponte"] = "ok"
+    except Exception as e:
+        r["ponte"] = "falha"
+        r["ponte_erro"] = "%s: %s" % (type(e).__name__, str(e).splitlines()[0] if str(e) else "")
+if torch is not None:
+    try:
+        import demucs.pretrained  # noqa: F401
+        r["demucs"] = "ok"
+    except Exception as e:
+        r["demucs"] = "falha"
+        r["demucs_erro"] = "%s: %s" % (type(e).__name__, e)
+try:
+    import onnxruntime  # noqa: F401
+    r["onnxruntime"] = "ok"
+except Exception as e:
+    r["onnxruntime"] = "falha"
+    r["onnxruntime_erro"] = "%s: %s" % (type(e).__name__, e)
+try:
+    from audio_separator.separator import Separator  # noqa: F401
+    r["audio_separator"] = "ok"
+except ModuleNotFoundError as e:
+    r["audio_separator"] = "ausente" if (e.name or "").startswith("audio_separator") else "falha"
+    r["audio_separator_erro"] = "%s: %s" % (type(e).__name__, e)
+except Exception as e:
+    r["audio_separator"] = "falha"
+    r["audio_separator_erro"] = "%s: %s" % (type(e).__name__, e)
+print("MIK_TESTE " + json.dumps(r), flush=True)
+"""
+
+
+def _python_console():
+    """python.exe em vez de pythonw.exe (para capturar a saída do teste)."""
+    exe = sys.executable or "python"
+    d, b = os.path.split(exe)
+    if b.lower() == "pythonw.exe":
+        alt = os.path.join(d, "python.exe")
+        if os.path.exists(alt):
+            return alt
+    return exe
+
+
+def testar_motor(timeout=300):
+    """Roda o teste num processo novo (pega o estado atual do venv em disco). Devolve dict."""
+    import subprocess, json
+    try:
+        p = subprocess.run([_python_console(), "-c", _TESTE_MOTOR], capture_output=True, text=True,
+                           timeout=timeout, encoding="utf-8", errors="replace")
+        saida = (p.stdout or "") + "\n" + (p.stderr or "")
+    except Exception as e:
+        return {"erro_teste": "%s: %s" % (type(e).__name__, e)}
+    for linha in saida.splitlines():
+        if linha.startswith("MIK_TESTE "):
+            try:
+                return json.loads(linha[len("MIK_TESTE "):])
+            except ValueError:
+                pass
+    return {"erro_teste": saida.strip()[-500:]}
+
+
+def _versao_tupla(v):
+    partes = []
+    for x in (v or "").split("+")[0].split(".")[:2]:
+        try:
+            partes.append(int(x))
+        except ValueError:
+            partes.append(0)
+    while len(partes) < 2:
+        partes.append(0)
+    return tuple(partes)
+
+
+def problemas_motor(r):
+    """Lista de problemas que impedem separar: 'numpy' (ponte numpy/torch) e 'onnxruntime'."""
+    probs = []
+    if "numpy_erro" in r or "torch_erro" in r or r.get("ponte") == "falha":
+        probs.append("numpy")
+    if r.get("onnxruntime") != "ok" and r.get("audio_separator") != "ausente":
+        # o audio-separator (qualidade máxima) importa onnxruntime; sem ele cai para o Demucs
+        if r.get("audio_separator") == "falha" and "onnxruntime" in (r.get("audio_separator_erro") or ""):
+            probs.append("onnxruntime")
+        elif r.get("onnxruntime") == "falha" and r.get("audio_separator") in (None, "ok", "falha"):
+            probs.append("onnxruntime")
+    return probs
+
+
+def _instalador_pacotes(args, timeout=1800):
+    """Instala pacotes no venv do motor: usa o uv do motor se existir, senão o pip do venv."""
+    import subprocess
+    uv = os.path.join(MOTOR, "uv", "uv.exe" if os.name == "nt" else "uv")
+    tentativas = []
+    if os.path.exists(uv):
+        tentativas.append([uv, "pip", "install", "--python", _python_console()] + args)
+    tentativas.append([_python_console(), "-m", "pip", "install"] + args)
+    ultimo = ""
+    for cmd in tentativas:
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               encoding="utf-8", errors="replace")
+            ultimo = ((p.stdout or "") + (p.stderr or "")).strip()[-1500:]
+            if p.returncode == 0:
+                return True, ultimo
+        except Exception as e:
+            ultimo = "%s: %s" % (type(e).__name__, e)
+    return False, ultimo
+
+
+def _log_reparo(msg):
+    try:
+        os.makedirs(MOTOR, exist_ok=True)
+        with open(os.path.join(MOTOR, "reparo_motor.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def _tem_uv():
+    return os.path.exists(os.path.join(MOTOR, "uv", "uv.exe" if os.name == "nt" else "uv"))
+
+
+def reparar_motor(r, probs):
+    """Conserta o venv do motor. numpy: versão compatível com o PyTorch instalado
+    (PyTorch < 2.3 foi compilado para numpy 1.x -> numpy 1.26.4; PyTorch >= 2.3 aceita numpy 2.x).
+    onnxruntime: versão CPU (funciona também com PyTorch CUDA)."""
+    ok_geral = True
+    if "numpy" in probs:
+        torch_v = _versao_tupla(r.get("torch"))
+        np_v = _versao_tupla(r.get("numpy"))
+        if r.get("numpy") and np_v >= (2, 0) and r.get("torch") and torch_v >= (2, 3):
+            alvo = "numpy>=2,<3"      # numpy 2 ok com torch >= 2.3: reinstala (instalação corrompida)
+        else:
+            alvo = "numpy==1.26.4"    # torch < 2.3 (ou numpy ausente): numpy 1.26.4
+        _log_reparo("reparando numpy (torch=%s numpy=%s) -> %s" % (r.get("torch"), r.get("numpy"), alvo))
+        flag = ["--reinstall-package", "numpy"] if _tem_uv() else ["--force-reinstall"]
+        ok, saida = _instalador_pacotes(flag + [alvo])
+        if not ok and flag != ["--force-reinstall"]:
+            ok, saida = _instalador_pacotes(["--force-reinstall", alvo])
+        _log_reparo("numpy: %s\n%s" % ("ok" if ok else "falhou", saida))
+        ok_geral = ok_geral and ok
+    if "onnxruntime" in probs:
+        _log_reparo("instalando onnxruntime (CPU)")
+        ok, saida = _instalador_pacotes(["onnxruntime"])
+        _log_reparo("onnxruntime: %s\n%s" % ("ok" if ok else "falhou", saida))
+        ok_geral = ok_geral and ok
+    return ok_geral
+
+
+_REPARO_FEITO = False
+
+
+def garantir_motor():
+    """Antes de separar: testa o motor e, se numpy/torch ou onnxruntime estiverem quebrados,
+    repara o venv sozinho (uma vez). Nunca derruba a separação: o Demucs tem a ponte reserva."""
+    global _REPARO_FEITO
+    if _REPARO_FEITO or os.environ.get("MIK_SEM_REPARO") == "1":
+        return
+    _REPARO_FEITO = True
+    try:
+        r = testar_motor()
+        probs = problemas_motor(r)
+        if not probs:
+            return
+        _log_reparo("teste do motor: %s -> problemas: %s" % (r, probs))
+        progresso(0.005, "Reparando motor...")
+        reparar_motor(r, probs)
+        r2 = testar_motor()
+        probs2 = problemas_motor(r2)
+        _log_reparo("depois do reparo: %s -> problemas: %s" % (r2, probs2))
+        if not probs2:
+            progresso(0.01, "Motor reparado, separando...")
+        else:
+            progresso(0.01, "Reparando motor... (seguindo com o Demucs)")
+    except Exception as e:
+        _log_reparo("reparo falhou: %s: %s" % (type(e).__name__, e))
+
+
 def ler_pedido(caminho):
     d = {}
     with open(caminho, "r", encoding="utf-8-sig") as f:
@@ -196,7 +443,7 @@ def preparar(dados, sr, sr_alvo, canal):
         lado = dados[:, 0 if canal == "L" else 1]
         dados = np.stack([lado, lado], axis=1)
     dados = dados[:, :2]
-    wav = torch.from_numpy(np.ascontiguousarray(dados.T))
+    wav = _np_para_torch(dados.T)
     if sr != sr_alvo:
         import julius
         wav = julius.resample_frac(wav, sr, sr_alvo)
@@ -386,6 +633,7 @@ def separar(entrada, saida, canal="ambos", modelo=None, rapido=False):
     os.makedirs(saida, exist_ok=True)
     STATUS = os.path.join(saida, "status.txt")
     modelo = modelo or MODELO_PADRAO
+    garantir_motor()
     _compat_runtime()
     if (modelo or "").strip().lower() in MODELOS_QUALIDADE and not rapido:
         return separar_qualidade(entrada, saida, canal, rapido=False)
@@ -435,7 +683,7 @@ def separar(entrada, saida, canal="ambos", modelo=None, rapido=False):
     nomes = list(model.sources)
     for i, fonte in enumerate(nomes):
         nome = NOMES.get(fonte, fonte.capitalize())
-        audio = fontes[i].cpu().numpy().T
+        audio = _torch_para_np(fontes[i]).T
         pico = float(np.abs(audio).max()) if audio.size else 0.0
         if pico > 0.999:          # evita clipar o FLAC
             audio = audio * (0.999 / pico)
@@ -459,7 +707,7 @@ def _gravar_flac(caminho, audio, sr):
     import numpy as np
     import soundfile as sf
     if hasattr(audio, "cpu"):
-        audio = audio.cpu().numpy()
+        audio = _torch_para_np(audio)
     audio = np.asarray(audio, dtype="float32")
     if audio.ndim == 2 and audio.shape[0] < audio.shape[1] and audio.shape[0] <= 8:
         audio = audio.T
@@ -580,10 +828,11 @@ def _roformer_voz(entrada, pasta_tmp, p0=0.08, p1=0.55):
 def separar_qualidade(entrada, saida, canal="ambos", rapido=False):
     """Cascata tipo Stem Splitter: Roformer (voz) + htdemucs_ft (bateria/baixo) + htdemucs_6s (guitarra/teclado)."""
     global STATUS
-    import numpy as np
-    import torch
     os.makedirs(saida, exist_ok=True)
     STATUS = os.path.join(saida, "status.txt")
+    garantir_motor()
+    import numpy as np
+    import torch
     _compat_runtime()
     t0 = time.time()
     progresso(0.01, "Carregando o motor (qualidade máxima)...")
@@ -607,7 +856,7 @@ def separar_qualidade(entrada, saida, canal="ambos", rapido=False):
             inst = np.stack([inst[:, idx], inst[:, idx]], axis=1)
 
     def _para_wav(arr, sr_alvo):
-        wav = torch.from_numpy(np.ascontiguousarray(arr.T))
+        wav = _np_para_torch(arr.T)
         if wav.shape[0] == 1:
             wav = wav.repeat(2, 1)
         wav = wav[:2]
@@ -651,7 +900,7 @@ def separar_qualidade(entrada, saida, canal="ambos", rapido=False):
         voz_res = s6["vocals"] if voz_res is None else voz_res + s6["vocals"]
 
     # voz = roformer + residual que o ft/6s ainda acharam no instrumental
-    voz_t = torch.from_numpy(np.ascontiguousarray(voz.T))
+    voz_t = _np_para_torch(voz.T)
     if voz_t.shape[0] == 1:
         voz_t = voz_t.repeat(2, 1)
     voz_t = voz_t[:2]
@@ -714,6 +963,20 @@ def _pedido_rapido(p):
 def principal(argv):
     rapido_cli = "--rapido" in argv
     argv = [a for a in argv if a != "--rapido"]
+    if len(argv) >= 2 and argv[1] == "--verificar-motor":
+        import json
+        r = testar_motor()
+        probs = problemas_motor(r)
+        print(json.dumps(r, ensure_ascii=False))
+        if "--reparar" in argv and probs:
+            print("Reparando motor...", flush=True)
+            reparar_motor(r, probs)
+            r = testar_motor()
+            probs = problemas_motor(r)
+            print(json.dumps(r, ensure_ascii=False))
+        graves = [p for p in probs if p == "numpy"]
+        print("MOTOR_OK" if not probs else ("MOTOR_PROBLEMAS " + ",".join(probs)), flush=True)
+        return 1 if graves else 0
     if len(argv) >= 2 and argv[1] == "--baixar-modelo":
         nome = argv[2] if len(argv) > 2 else MODELO_PADRAO
         if (nome or "").strip().lower() in MODELOS_QUALIDADE or nome == "todos":

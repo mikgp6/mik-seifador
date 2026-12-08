@@ -80,10 +80,35 @@ if [ "$TEM_NVIDIA" = "1" ]; then
 else
   "$UV" pip install --python "$PY" torch==2.2.2 torchaudio==2.2.2 >> "$LOG" 2>&1 || true
 fi
+# build 4: o audio-separator 0.48 pede numpy>=2 (e o onnxruntime só vem no extra "cpu").
+# PyTorch < 2.3 (Mac Intel: 2.2.2) foi compilado para numpy 1.x -> "Numpy is not available".
+# Fixa o numpy compatível com o PyTorch REALMENTE instalado e instala o onnxruntime (CPU).
+passo 0.78 "Ajustando numpy e onnxruntime (compatíveis com o PyTorch)..."
+TORCH_VER="$("$PY" -c "import torch; print(torch.__version__.split('+')[0])" 2>/dev/null | tail -n 1)"
+echo "PyTorch instalado: $TORCH_VER" >> "$LOG"
+TMAJ="$(echo "$TORCH_VER" | cut -d. -f1)"; TMIN="$(echo "$TORCH_VER" | cut -d. -f2)"
+case "$TMAJ$TMIN" in *[!0-9]*|'') TMAJ=0; TMIN=0 ;; esac
+if [ "$TMAJ" -lt 2 ] || { [ "$TMAJ" -eq 2 ] && [ "$TMIN" -lt 3 ]; }; then
+  NUMPY_ALVO="numpy==1.26.4"
+else
+  NUMPY_ALVO="numpy>=2,<3"
+fi
+"$UV" pip install --python "$PY" "$NUMPY_ALVO" >> "$LOG" 2>&1 || echo "AVISO: não consegui ajustar o numpy; o teste do motor tenta reparar." >> "$LOG"
+# onnxruntime (CPU) é só para a qualidade máxima; se falhar, o motor segue com o Demucs
+"$UV" pip install --python "$PY" onnxruntime >> "$LOG" 2>&1 || echo "AVISO: onnxruntime não instalou; o motor segue com o Demucs." >> "$LOG"
 passo 0.85 "Baixando o modelo padrão htdemucs_6s (~80 MB)..."
 MIK_MOTOR="$BASE" "$PY" "$KIT/separar.py" --baixar-modelo >> "$LOG" 2>&1 || falha "não consegui baixar o modelo"
 passo 0.95 "Limpando arquivos temporários..."
 "$UV" cache clean >> "$LOG" 2>&1
+# build 4: teste do motor (torch, numpy, ponte numpy<->torch, demucs, onnxruntime, audio-separator)
+passo 0.97 "Testando o motor de separação..."
+TESTE="$(MIK_MOTOR="$BASE" "$PY" "$KIT/separar.py" --verificar-motor --reparar 2>&1)"
+echo "$TESTE" >> "$LOG"
+case "$TESTE" in
+  *MOTOR_OK*) ;;
+  *MOTOR_PROBLEMAS*numpy*) falha "o motor de separação não passou no teste (numpy/PyTorch)" ;;
+  *) echo "AVISO: o teste do motor ainda aponta problemas (veja acima)." >> "$LOG" ;;
+esac
 if [ "$TEM_NVIDIA" = "1" ]; then TORCH=cuda; else TORCH=cpu; fi
 printf 'motor=1\nuv=%s\nmodelo=htdemucs_6s\ntorch=%s\naudio_separator=%s\n' "$UV_VERSAO" "$TORCH" "$AS_VER" > "$BASE/versao.txt"
 echo "OK" > "$STATUS"

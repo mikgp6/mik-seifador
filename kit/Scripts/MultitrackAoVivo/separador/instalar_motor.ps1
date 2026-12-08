@@ -76,11 +76,35 @@ try {
   } else {
     Rodar $uv @('pip', 'install', '--python', $py, 'torch==2.2.2', 'torchaudio==2.2.2')
   }
+  # build 4: o audio-separator 0.48 pede numpy>=2 (e o onnxruntime só vem no extra "cpu").
+  # PyTorch < 2.3 (o do motor: 2.2.2) foi compilado para numpy 1.x -> "Numpy is not available".
+  # Fixa o numpy compatível com o PyTorch REALMENTE instalado e instala o onnxruntime (CPU).
+  Passo 0.78 'Ajustando numpy e onnxruntime (compatíveis com o PyTorch)...'
+  $torchVer = (& $py -c "import torch; print(torch.__version__.split('+')[0])" 2>$null | Select-Object -Last 1)
+  if (-not $torchVer) { $torchVer = '0.0' }
+  $tv = [version](($torchVer -split '\.')[0..1] -join '.')
+  Add-Content -Path $Log -Value "PyTorch instalado: $torchVer" -Encoding UTF8
+  if ($tv -lt [version]'2.3') { $numpyAlvo = 'numpy==1.26.4' } else { $numpyAlvo = 'numpy>=2,<3' }
+  Rodar $uv @('pip', 'install', '--python', $py, $numpyAlvo)
+  # onnxruntime (CPU) é só para a qualidade máxima; se falhar, o motor segue com o Demucs
+  try { Rodar $uv @('pip', 'install', '--python', $py, 'onnxruntime') } catch {
+    Add-Content -Path $Log -Value "AVISO: onnxruntime não instalou ($($_.Exception.Message)); o motor segue com o Demucs." -Encoding UTF8
+  }
   Passo 0.85 'Baixando o modelo padrão htdemucs_6s (~80 MB)...'
   $env:MIK_MOTOR = $Base
   Rodar $py @((Join-Path $KitDir 'separar.py'), '--baixar-modelo')
   Passo 0.95 'Limpando arquivos temporários...'
   $ErrorActionPreference = 'Continue'; & $uv cache clean 2>&1 | Out-Null; $ErrorActionPreference = 'Stop'
+  # build 4: teste do motor (torch, numpy, ponte numpy<->torch, demucs, onnxruntime, audio-separator)
+  Passo 0.97 'Testando o motor de separação...'
+  $teste = (& $py (Join-Path $KitDir 'separar.py') '--verificar-motor' '--reparar' 2>&1 | ForEach-Object { "$_" })
+  $teste | Out-File -FilePath $Log -Append -Encoding UTF8
+  if (-not ($teste -match 'MOTOR_OK')) {
+    Add-Content -Path $Log -Value 'AVISO: o teste do motor ainda aponta problemas (veja acima).' -Encoding UTF8
+    if ($teste -match 'MOTOR_PROBLEMAS[^\r\n]*numpy') {
+      throw "o motor de separação não passou no teste (numpy/PyTorch) - veja $Log"
+    }
+  }
   $torchKind = $(if ($temNvidia) { 'cuda' } else { 'cpu' })
   Set-Content -Path (Join-Path $Base 'versao.txt') -Value "motor=1`nuv=$UV_VERSAO`nmodelo=htdemucs_6s`ntorch=$torchKind`naudio_separator=0.48.0`n" -Encoding UTF8
   [IO.File]::WriteAllText($Status, "OK`n", (New-Object Text.UTF8Encoding $false))
