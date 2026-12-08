@@ -1,8 +1,8 @@
 {
  "versao": "1.8",
- "build": 3,
- "data": "2026-11-25T01:05:58-03:00",
- "ref": "0e74a3c3481e9cc78893a0b4e557d17ea3cf61b6",
+ "build": 4,
+ "data": "2026-12-07T22:07:50-03:00",
+ "ref": "8a7cd3978d9164bb4d66a941bcd25985ee5622d4",
  "arquivos": [
   {
    "caminho": "KeyMaps/MultitrackAoVivo.ReaperKeyMap",
@@ -251,13 +251,13 @@
   },
   {
    "caminho": "Scripts/MultitrackAoVivo/separador/instalar_motor.ps1",
-   "sha256": "ff7102ada942b18b5811d8f439d2d0d20c1bdae8e49c744f1642259d04fd9a31",
-   "tamanho": 5070
+   "sha256": "0d32eb186fdf08f8394b29870abb8259638fa0821ea0c8cb8463f9124aa3e5f0",
+   "tamanho": 6828
   },
   {
    "caminho": "Scripts/MultitrackAoVivo/separador/instalar_motor.sh",
-   "sha256": "73fafcf8d899bbcfdc3842391d87b468361395cf3c712dc90009a9ed7f765ff8",
-   "tamanho": 5315
+   "sha256": "374b368c1a21b608bc8935fb3b3c2c5a36986f6ffafaf6a3fc366ae2722ab5ff",
+   "tamanho": 6961
   },
   {
    "caminho": "Scripts/MultitrackAoVivo/separador/requisitos_mac_arm.txt",
@@ -276,9 +276,9 @@
   },
   {
    "caminho": "Scripts/MultitrackAoVivo/separador/separar.py",
-   "sha256": "4f0e91b5778a817e6e2d47d35789138bbd17b05cc62520655dca34c7c29881bc",
-   "tamanho": 29930
+   "sha256": "83cce8bd30a0ce340bd0ecc6bd239259d21c5c6e5505a6dacbfad13e2af5627a",
+   "tamanho": 40053
   }
  ],
- "notas": "Corrige a atualização no REAPER: o mt_lib.lua da build 2 passava do limite de 200 variáveis locais do Lua e o atualizador recusava o arquivo (“script com erro”), sem trocar nada. A exportação de trilhas foi para um módulo à parte. Exportar trilhas (Menu ou Ctrl+Shift+X / Cmd+Shift+X): pasta Exportar com as 6 trilhas (as que existirem), click e guia em WAV do mesmo comprimento, LEIA-ME (BPM, compasso, seções) e MIDI de tempo/marcadores, para qualquer DAW. A janela do painel abre em tamanho padrão que cabe na tela (também no Mac) e não reabre minimizada. No Mac Intel, o motor de separação segue com Demucs na CPU quando o audio-separator não tem wheel de PyTorch 2.3+."
+ "notas": "Corrige a separação de trilhas que falhava com \"Numpy is not available\" (e \"No module named 'onnxruntime'\" na qualidade máxima) quando o motor ficava com numpy 2.x junto do PyTorch 2.2.2. Agora, antes de separar, o Mik Seifador testa o motor e, se precisar, repara sozinho (numpy compatível com o PyTorch instalado + onnxruntime), mostrando \"Reparando motor...\" no painel. Mesmo sem reparo, o Demucs usa uma ponte reserva numpy/PyTorch e separa as 6 trilhas. Os instaladores do motor (Windows e Mac) passam a fixar o numpy compatível, instalar o onnxruntime e testar o motor no fim."
 }
